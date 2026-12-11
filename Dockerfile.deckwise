@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --prefix Common \
     && npm ci --omit=dev --prefix FileConverter \
     && node -e "require('./DocService/node_modules/sharp')"
 
-FROM onlyoffice/documentserver:9.3.0@sha256:36a0994d733bc98cb5e6309e58eb3dd8bf12dd1f059f2a7055ac6001af2d555f
+FROM onlyoffice/documentserver:9.3.0@sha256:87f7dc0836124b4732e690af626114069643a2b76b916d7dfd5f55b8f3e3c88f
 WORKDIR /var/www/onlyoffice/documentserver/server
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=server --chown=ds:ds Common/sources Common/sources
