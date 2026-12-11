@@ -20,16 +20,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare the pinned Docs server
         run: |
-          git -c submodule.server.url=https://github.com/ONLYOFFICE/server.git submodule update --init --depth 1 server
-          git -C server apply ../deckwise-server.patch
+          mkdir -p build-inputs
+          git clone --filter=blob:none https://github.com/ONLYOFFICE/server.git build-inputs/server
+          git -C build-inputs/server checkout 34adaeeb4cc1e032a5cf188924880a25546dc67c
+          git -C build-inputs/server apply "$GITHUB_WORKSPACE/deckwise-server-9.3.patch"
 
-      - name: Check out SDK.js
-        uses: actions/checkout@v4
-        with:
-          repository: ONLYOFFICE/sdkjs
-          ref: 3679e0375a758d7dc59d31337a45461be3525ed8
-          path: build-inputs/sdk
-          persist-credentials: false
       - name: Check out WiseOffice
         uses: actions/checkout@v4
         with:
@@ -49,7 +44,6 @@ jobs:
           node-version: 24
       - name: Build the SDK and WiseOffice assets
         run: |
-          PRODUCT_VERSION=10.0.0 BUILD_NUMBER=169 python3 build-inputs/sdk/build/build.py --product slide
           (cd build-inputs/office && corepack pnpm install --frozen-lockfile)
           (cd build-inputs/desktop && corepack pnpm install --frozen-lockfile)
           (cd build-inputs/desktop && corepack pnpm --filter '@pi-desktop/desktop^...' --fail-if-no-match build)
@@ -76,7 +70,7 @@ jobs:
           printf '%s' "$ACR_PASSWORD" | docker login "${IMAGE_REPOSITORY%%/*}" --username "$ACR_USERNAME" --password-stdin
           output="$RUNNER_TEMP/docs"
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-            --build-context slide-sdk=build-inputs/sdk/deploy/sdkjs/slide \
+            --build-context server=build-inputs/server \
             --build-context wiseoffice="$output/teaching" \
             --build-context client="$output/client" \
             -f Dockerfile.deckwise -t "$IMAGE_REPOSITORY:$GITHUB_SHA" --push .

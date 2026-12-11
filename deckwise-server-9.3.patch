@@ -1,0 +1,665 @@
+diff --git a/DocService/sources/DocsCoServer.js b/DocService/sources/DocsCoServer.js
+index 0b0ca5a0..048c4ec8 100644
+--- a/DocService/sources/DocsCoServer.js
++++ b/DocService/sources/DocsCoServer.js
+@@ -102,6 +102,8 @@ const operationContext = require('./../../Common/sources/operationContext');
+ const tenantManager = require('./../../Common/sources/tenantManager');
+ const {notificationTypes, ...notificationService} = require('../../Common/sources/notificationService');
+ const aiProxyHandler = require('./ai/aiProxyHandler');
++const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('./deckwiseEditorAccess');
++const deckwiseEditorAccess = createEditorAccess(process.env.DECKWISE_DOCS_ACCESS_URL, process.env.DECKWISE_DOCS_ACCESS_SECRET);
+ 
+ const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
+ const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
+@@ -954,7 +956,8 @@ async function applyForceSaveCache(
+   opt_formdata,
+   opt_userId,
+   opt_userIndex,
+-  opt_prevTime
++  opt_prevTime,
++  opt_snapshotRequestId
+ ) {
+   const res = {ok: false, notModified: false, inProgress: false, startedForceSave: null};
+   if (!forceSave) {
+@@ -962,8 +965,11 @@ async function applyForceSaveCache(
+     return res;
+   }
+   const forceSaveCache = await checkForceSaveCache(ctx, forceSave.convertInfo);
++  if (opt_snapshotRequestId && forceSave.started && !forceSave.ended) {
++    return res;
++  }
+   if (forceSaveCache.hasCache || forceSave.ended) {
+-    if (commonDefines.c_oAscForceSaveTypes.Form === type || commonDefines.c_oAscForceSaveTypes.Internal === type || !forceSave.ended) {
++    if (opt_snapshotRequestId || commonDefines.c_oAscForceSaveTypes.Form === type || commonDefines.c_oAscForceSaveTypes.Internal === type || !forceSave.ended) {
+       //c_oAscForceSaveTypes.Form has uniqueue options {'documentLayout': {'isPrint': true}}; dont use it for other types
+       const forceSaveCached = forceSaveCache.cmd?.getForceSave()?.getType();
+       const cacheHasSameOptions =
+@@ -975,6 +981,9 @@ async function applyForceSaveCache(
+           res.notModified = true;
+         } else {
+           const cmd = forceSaveCache.cmd;
++          if (opt_snapshotRequestId) {
++            cmd.setUserData(opt_snapshotRequestId);
++          }
+           cmd.setUserConnectionDocId(opt_userConnectionDocId);
+           cmd.setUserConnectionId(opt_userConnectionId);
+           cmd.setResponseKey(opt_responseKey);
+@@ -1039,7 +1048,8 @@ async function startForceSave(
+   opt_initShardKey,
+   opt_jsonParams,
+   opt_changeInfo,
+-  opt_prevTime
++  opt_prevTime,
++  opt_snapshot
+ ) {
+   const tenForceSaveUsingButtonWithoutChanges = ctx.getCfg(
+     'services.CoAuthoring.server.forceSaveUsingButtonWithoutChanges',
+@@ -1064,7 +1074,7 @@ async function startForceSave(
+         opt_conn &&
+         (commonDefines.c_oAscForceSaveTypes.Form === type ||
+           (commonDefines.c_oAscForceSaveTypes.Button === type && tenForceSaveUsingButtonWithoutChanges));
+-      const startWithoutChanges = !forceSave && (forceSaveWithConnection || opt_changeInfo);
++      const startWithoutChanges = !forceSave && (forceSaveWithConnection || opt_changeInfo || opt_snapshot);
+       if (startWithoutChanges) {
+         //stub to send forms without changes
+         const newChangesLastDate = new Date();
+@@ -1074,7 +1084,18 @@ async function startForceSave(
+         if (opt_conn) {
+           changeInfo = getExternalChangeInfo(opt_conn.user, newChangesLastTime, opt_conn.lang);
+         }
+-        await editorData.setForceSave(ctx, docId, newChangesLastTime, 0, baseUrl, changeInfo, null);
++        if (opt_snapshot && !changeInfo) {
++          // No force-save record can also occur after a Docs process restart.
++          // Use the saved change index so a snapshot still includes committed edits.
++          const user = hvals.map(value => JSON.parse(value)).find(value => !value.view && !value.isCloseCoAuthoring);
++          if (!user?.id || !user?.idOriginal) {
++            res.code = commonDefines.c_oAscServerCommandErrors.UnknownError;
++            return res;
++          }
++          changeInfo = getExternalChangeInfo(user, newChangesLastTime, 'en');
++        }
++        const index = opt_snapshot ? await co(getChangesIndex(ctx, docId)) : 0;
++        await editorData.setForceSave(ctx, docId, newChangesLastTime, index, baseUrl, changeInfo, null);
+         forceSave = await editorData.getForceSave(ctx, docId);
+       }
+       const applyCacheRes = await applyForceSaveCache(
+@@ -1088,7 +1109,8 @@ async function startForceSave(
+         opt_formdata,
+         opt_userId,
+         opt_userIndex,
+-        opt_prevTime
++        opt_prevTime,
++        opt_snapshot ? opt_userdata : undefined
+       );
+       startedForceSave = applyCacheRes.startedForceSave;
+       if (applyCacheRes.notModified) {
+@@ -1256,8 +1278,35 @@ async function startWopiRPC(ctx, docId, userId, userIdOriginal, data) {
+ }
+ function* startRPC(ctx, conn, responseKey, data) {
+   const docId = conn.docId;
++  if (data.type === 'deckwiseTeachingRead') {
++    let result = {code: 46606, message: 'ONLINE_TEACHING_UNAVAILABLE'};
++    if (deckwiseEditorAccess && conn.user && isManagedClientUserId(conn.user.idOriginal) && conn.editorType === EditorTypes.presentation) {
++      try {
++        result = yield deckwiseEditorAccess.teaching(docId, conn.user.idOriginal, data.assetId);
++      } catch {
++        // Keep the unavailable result so the client can retry.
++      }
++    }
++    sendDataRpc(ctx, conn, responseKey, result);
++    return;
++  }
++  if (data.type === 'deckwiseTeachingTts') {
++    let result = {code: 46000, message: 'ONLINE_TTS_UNAVAILABLE'};
++    if (deckwiseEditorAccess && conn.user && !conn.user.view && conn.editorType === EditorTypes.presentation) {
++      try {
++        result = yield deckwiseEditorAccess.tts(docId, conn.user.idOriginal, data.command);
++      } catch {
++        result = {code: 46016, message: 'UPSTREAM_OUTCOME_UNKNOWN'};
++      }
++    }
++    sendDataRpc(ctx, conn, responseKey, result);
++    return;
++  }
+   ctx.logger.debug('startRPC start responseKey:%s , %j', responseKey, data);
+   switch (data.type) {
++    case 'deckwiseTeachingSaveCapability':
++      sendDataRpc(ctx, conn, responseKey, {available: !!conn.user && !conn.user.view && conn.editorType === EditorTypes.presentation});
++      break;
+     case 'sendForm': {
+       let forceSaveRes;
+       if (conn.user) {
+@@ -1483,6 +1532,13 @@ function dropUserFromDocument(ctx, docId, users, description) {
+     }
+   }
+ }
++
++function closeDeckwiseConnection(ctx, conn, access) {
++  if (!conn.connected) return;
++  if (access === 'unavailable') ctx.logger.warn('DeckWise editor access check unavailable');
++  sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
++  conn.disconnect(true);
++}
+ function getLocalConnectionCount(ctx, docId) {
+   return connections.reduce((count, conn) => {
+     if (conn.docId === docId && conn.tenant === ctx.tenant) {
+@@ -1903,6 +1959,14 @@ exports.install = function (server, app, callbackFunction) {
+               ctx.logger.debug('Server shutdown receive data');
+               return;
+             }
++            if (deckwiseEditorAccess && guardedMessages.has(data.type)) {
++              const access = conn.user && (yield deckwiseEditorAccess(conn.docId, conn.user.idOriginal, isWriteMessage(data, conn.user)));
++              if (access !== 'allowed') {
++                closeDeckwiseConnection(ctx, conn, access);
++                return;
++              }
++              if (!conn.connected) return;
++            }
+             if (
+               (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
+               ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
+@@ -1940,6 +2004,7 @@ exports.install = function (server, app, callbackFunction) {
+                 yield* isSaveLock(ctx, conn, data);
+                 break;
+               case 'unSaveLock':
++                conn.deckwiseTeachingSave = undefined;
+                 yield* unSaveLock(ctx, conn, -1, -1, -1);
+                 break; // The index is sent -1, because this is an emergency withdrawal without saving
+               case 'getMessages':
+@@ -2013,6 +2078,7 @@ exports.install = function (server, app, callbackFunction) {
+         });
+       });
+       conn.on('disconnect', reason => {
++        clearInterval(conn.deckwiseAccessTimer);
+         return co(function* () {
+           const ctx = new operationContext.Context();
+           try {
+@@ -2816,6 +2882,10 @@ exports.install = function (server, app, callbackFunction) {
+         if (checkJwtRes.decoded) {
+           isDecoded = true;
+           const decoded = checkJwtRes.decoded;
++          if (deckwiseEditorAccess && (!decoded.document?.key || !decoded.editorConfig?.user?.id)) {
++            closeDeckwiseConnection(ctx, conn);
++            return;
++          }
+           let fillDataFromJwtRes = false;
+           if (wopiClient.isWopiJwtToken(decoded)) {
+             //wopi
+@@ -2843,7 +2913,7 @@ exports.install = function (server, app, callbackFunction) {
+               }
+             }
+           }
+-          if (!fillDataFromJwtRes) {
++          if (!fillDataFromJwtRes || (deckwiseEditorAccess && (decoded.document.key !== data.docid || decoded.editorConfig.user.id !== data.user.id))) {
+             ctx.logger.warn('fillDataFromJwt return false');
+             sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
+             conn.disconnect(true);
+@@ -2860,6 +2930,19 @@ exports.install = function (server, app, callbackFunction) {
+       const docId = data.docid;
+       const user = data.user;
+ 
++      if (isManagedClientUserId(user.id) && !deckwiseEditorAccess) {
++        closeDeckwiseConnection(ctx, conn);
++        return;
++      }
++      if (deckwiseEditorAccess) {
++        const access = isDecoded && (yield deckwiseEditorAccess(docId, user.id, isEditMode(data.permissions, data.mode)));
++        if (access !== 'allowed') {
++          closeDeckwiseConnection(ctx, conn, access);
++          return;
++        }
++      }
++      if (!conn.connected) return;
++
+       let wopiParams = null,
+         wopiParamsFull = null,
+         openedAtStr;
+@@ -2968,6 +3051,21 @@ exports.install = function (server, app, callbackFunction) {
+         indexUser: curIndexUser,
+         view: !isEditMode(data.permissions, data.mode)
+       };
++      if (deckwiseEditorAccess && !conn.deckwiseAccessTimer) {
++        let checking = false;
++        conn.deckwiseAccessTimer = setInterval(async () => {
++          if (!conn.connected || checking) return;
++          checking = true;
++          try {
++            const access = await deckwiseEditorAccess(conn.docId, conn.user.idOriginal, !conn.user.view);
++            if (access !== 'allowed') {
++              closeDeckwiseConnection(ctx, conn, access);
++            }
++          } finally {
++            checking = false;
++          }
++        }, 5000);
++      }
+       if (conn.user.view && utils.isLiveViewerSupport(licenseInfo)) {
+         conn.coEditingMode = data.coEditingMode;
+       }
+@@ -3544,6 +3642,17 @@ exports.install = function (server, app, callbackFunction) {
+       userId = conn.user.id;
+     ctx.logger.info('Start saveChanges: reSave: %s', data.reSave);
+ 
++    const teachingSave = conn.deckwiseTeachingSave;
++    if (teachingSave || data.deckwiseTeachingSaveId !== undefined) {
++      if (!teachingSave || teachingSave.id !== data.deckwiseTeachingSaveId || teachingSave.saving ||
++          !data.startSaveChanges || !data.endSaveChanges ||
++          (data.deleteIndex != null && data.deleteIndex !== -1 && data.deleteIndex !== teachingSave.index)) {
++        sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
++        conn.disconnect(true);
++        return;
++      }
++      teachingSave.saving = true;
++    }
+     const lockRes = yield editorData.lockSave(ctx, docId, userId, tenExpSaveLock);
+     if (!lockRes) {
+       //should not be here. cfgExpSaveLock - 60sec, sockjs disconnects after 25sec
+@@ -3553,6 +3662,12 @@ exports.install = function (server, app, callbackFunction) {
+ 
+     let puckerIndex = yield* getChangesIndex(ctx, docId);
+ 
++    if (teachingSave && teachingSave.index !== puckerIndex) {
++      yield editorData.unlockSave(ctx, docId, userId);
++      sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
++      conn.disconnect(true);
++      return;
++    }
+     if (constants.CONN_CLOSED === conn.conn.readyState) {
+       //closing could happen during async action
+       return;
+@@ -3659,11 +3774,11 @@ exports.install = function (server, app, callbackFunction) {
+           userId
+         );
+       }
+-      // Automatically remove the lock ourselves and send the index to save
+-      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex);
+-      //last save
++      // Publish the force-save checkpoint before releasing the save lock.
+       const changeInfo = getExternalChangeInfo(conn.user, newChangesLastTime, conn.lang);
+       yield resetForceSaveAfterChanges(ctx, docId, newChangesLastTime, puckerIndex, utils.getBaseUrlByConnection(ctx, conn), changeInfo);
++      conn.deckwiseTeachingSave = undefined;
++      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex, teachingSave?.id);
+     } else {
+       let changesToSend = arrNewDocumentChanges;
+       if (changesToSend.length > tenPubSubMaxChanges) {
+@@ -3706,6 +3821,37 @@ exports.install = function (server, app, callbackFunction) {
+     if (!conn.user) {
+       return;
+     }
++    if (conn.deckwiseTeachingSave) {
++      sendData(ctx, conn, {type: 'saveLock', saveLock: true});
++      return;
++    }
++    if (data.deckwiseTeachingSaveId !== undefined) {
++      const id = data.deckwiseTeachingSaveId;
++      const index = data.syncChangesIndex;
++      if (conn.editorType !== EditorTypes.presentation || conn.user.view ||
++          typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
++          !Number.isSafeInteger(index) || index < 0 || conn.deckwiseTeachingLockPending) {
++        sendData(ctx, conn, {type: 'saveLock', saveLock: true});
++        return;
++      }
++      conn.deckwiseTeachingLockPending = true;
++      try {
++        let granted = yield editorData.lockSave(ctx, conn.docId, conn.user.id, tenExpSaveLock);
++        if (granted && (yield* getChangesIndex(ctx, conn.docId)) !== index) {
++          yield editorData.unlockSave(ctx, conn.docId, conn.user.id);
++          granted = false;
++        }
++        if (granted) conn.deckwiseTeachingSave = {id, index};
++        sendData(ctx, conn, {type: 'saveLock', saveLock: !granted, deckwiseTeachingSaveId: id, syncChangesIndex: index});
++      } finally {
++        conn.deckwiseTeachingLockPending = false;
++      }
++      return;
++    }
++    if (conn.deckwiseTeachingLockPending) {
++      sendData(ctx, conn, {type: 'saveLock', saveLock: true});
++      return;
++    }
+     let lockRes = true;
+     //check changesIndex for compatibility or 0 in case of first save
+     if (data.syncChangesIndex) {
+@@ -3744,10 +3890,10 @@ exports.install = function (server, app, callbackFunction) {
+   }
+ 
+   // Removing lock from save
+-  function* unSaveLock(ctx, conn, index, time, syncChangesIndex) {
++  function* unSaveLock(ctx, conn, index, time, syncChangesIndex, deckwiseTeachingSaveId) {
+     const unlockRes = yield editorData.unlockSave(ctx, conn.docId, conn.user.id);
+     if (commonDefines.c_oAscUnlockRes.Locked !== unlockRes) {
+-      sendData(ctx, conn, {type: 'unSaveLock', index, time, syncChangesIndex});
++      sendData(ctx, conn, {type: 'unSaveLock', index, time, syncChangesIndex, deckwiseTeachingSaveId});
+     } else {
+       ctx.logger.warn('unSaveLock failure');
+     }
+@@ -4578,7 +4724,7 @@ async function proxyCommand(ctx, req, params) {
+  * @param output{{ key: string, error: number, version: undefined | string, users: [string]}}} Mutable. Response body.
+  * @returns undefined.
+  */
+-function* commandHandle(ctx, params, req, output) {
++function* commandHandle(ctx, params, req, output, signed) {
+   const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
+ 
+   const docId = params.key;
+@@ -4621,20 +4767,23 @@ function* commandHandle(ctx, params, req, output) {
+       break;
+     }
+     case 'forcesave': {
+-      const forceSaveRes = yield startForceSave(
+-        ctx,
+-        docId,
+-        commonDefines.c_oAscForceSaveTypes.Command,
+-        params.userdata,
+-        undefined,
+-        undefined,
+-        undefined,
+-        undefined,
+-        undefined,
+-        undefined,
+-        utils.getBaseUrlByRequest(ctx, req)
+-      );
+-      output.error = forceSaveRes.code;
++      const snapshot = signed && deckwiseEditorAccess && params.deckwiseSnapshot === true &&
++        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(params.userdata);
++      const lock = snapshot ? 'deckwise-snapshot-' + params.userdata : null;
++      if (lock && !(yield editorData.lockSave(ctx, docId, lock, ctx.getCfg('services.CoAuthoring.expire.saveLock', cfgExpSaveLock)))) {
++        output.error = commonDefines.c_oAscServerCommandErrors.UnknownError;
++        break;
++      }
++      try {
++        const forceSaveRes = yield startForceSave(
++          ctx, docId, commonDefines.c_oAscForceSaveTypes.Command, params.userdata,
++          undefined, undefined, undefined, undefined, undefined, undefined, utils.getBaseUrlByRequest(ctx, req),
++          undefined, undefined, undefined, undefined, undefined, undefined, undefined, snapshot
++        );
++        output.error = forceSaveRes.code;
++      } finally {
++        if (lock) yield editorData.unlockSave(ctx, docId, lock);
++      }
+       break;
+     }
+     case 'meta': {
+@@ -4720,7 +4869,7 @@ exports.commandFromServer = function (req, res) {
+           postRes = yield proxyCommand(ctx, req, params);
+         } else {
+           ctx.logger.debug('commandFromServer: c = %s', params.c);
+-          yield* commandHandle(ctx, params, req, output);
++          yield* commandHandle(ctx, params, req, output, authRes.isDecoded);
+         }
+       }
+     } catch (err) {
+diff --git a/DocService/sources/canvasservice.js b/DocService/sources/canvasservice.js
+index 8c4b9cb3..5816caff 100644
+--- a/DocService/sources/canvasservice.js
++++ b/DocService/sources/canvasservice.js
+@@ -50,6 +50,16 @@ const constants = require('./../../Common/sources/constants');
+ const commonDefines = require('./../../Common/sources/commondefines');
+ const storage = require('./../../Common/sources/storage/storage-base');
+ const formatChecker = require('./../../Common/sources/formatchecker');
++const {createDeckWiseArchive} = require('./deckwiseArchive');
++const archiveDeckWiseSave = createDeckWiseArchive(process.env.DECKWISE_DOCS_ACCESS_URL, process.env.DECKWISE_DOCS_ACCESS_SECRET);
++
++async function sendSaveCallback(ctx, uri, output, checkAuthorization, savePath) {
++  if (archiveDeckWiseSave && output.getExtName() === 'pptx') {
++    const archive = await archiveDeckWiseSave(uri, output.getStatus(), output.getKey(), () => storage.createReadStream(ctx, savePath));
++    if (archive) Object.assign(output, archive);
++  }
++  return docsCoServer.sendServerRequest(ctx, uri, output, checkAuthorization);
++}
+ const statsDClient = require('./../../Common/sources/statsdclient');
+ const operationContext = require('./../../Common/sources/operationContext');
+ const tenantManager = require('./../../Common/sources/tenantManager');
+@@ -1206,7 +1216,7 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted) {
+                   replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
+                 }
+               } else {
+-                replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
++                replyStr = yield sendSaveCallback(ctx, uri, outputSfc, checkAndFixAuthorizationLength, savePathDoc);
+               }
+               const replyData = docsCoServer.parseReplyData(ctx, replyStr);
+               isSfcmSuccess = replyData && commonDefines.c_oAscServerCommandErrors.NoError == replyData.error;
+@@ -1243,7 +1253,7 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted) {
+                   replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
+                 }
+               } else {
+-                replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
++                replyStr = yield sendSaveCallback(ctx, uri, outputSfc, checkAndFixAuthorizationLength, savePathDoc);
+               }
+             } catch (err) {
+               ctx.logger.error('sendServerRequest error: url = %s;data = %j %s', uri, outputSfc, err.stack);
+diff --git a/DocService/sources/deckwiseArchive.js b/DocService/sources/deckwiseArchive.js
+new file mode 100644
+index 00000000..de45cdc4
+--- /dev/null
++++ b/DocService/sources/deckwiseArchive.js
+@@ -0,0 +1,77 @@
++'use strict';
++
++const {createHash} = require('node:crypto');
++
++const maxBytes = 1024 ** 3;
++
++function createDeckWiseArchive(accessUrl, secret, request = fetch) {
++  if (!accessUrl || !secret) return null;
++  const access = new URL(accessUrl);
++  const grantUrl = new URL('archive-grant', access);
++  const callback = new URL('callback', access);
++  return async (uri, status, key, streamFactory) => {
++    if (uri !== callback.href || (status !== 2 && status !== 6)) return null;
++
++    const source = await streamFactory();
++    const size = source.contentLength;
++    if (!Number.isSafeInteger(size) || size < 1 || size > maxBytes) {
++      source.readStream.destroy();
++      throw new Error('DeckWise saved PPTX exceeds the archive size limit');
++    }
++    const sha256 = createHash('sha256');
++    const md5 = createHash('md5');
++    let bytes = 0;
++    for await (const chunk of source.readStream) {
++      bytes += chunk.length;
++      if (bytes > size) throw new Error('DeckWise saved PPTX changed during hashing');
++      sha256.update(chunk);
++      md5.update(chunk);
++    }
++    if (bytes !== size) throw new Error('DeckWise saved PPTX is incomplete');
++    const hash = sha256.digest('hex');
++    const checksum = md5.digest('base64');
++    const grant = async () => {
++      const response = await request(grantUrl, {
++        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(35_000),
++        headers: {'Content-Type': 'application/json', 'X-DeckWise-Docs-Access': secret},
++        body: JSON.stringify({key, status, sha256: hash, md5: checksum, size})
++      });
++      if (!response.ok) {
++        await response.body?.cancel();
++        throw new Error('DeckWise save archive grant unavailable');
++      }
++      return response.json();
++    };
++    const target = await grant();
++    if (target.url !== null) {
++      const url = new URL(target.url);
++      if (url.protocol !== 'https:' || url.username || url.password || url.hash ||
++          !/^[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/u.test(url.hostname)) {
++        throw new Error('Invalid DeckWise archive destination');
++      }
++      const headers = new Headers(target.headers);
++      if (headers.get('content-md5') !== checksum || headers.get('x-oss-meta-source-sha256') !== hash ||
++          headers.get('x-oss-forbid-overwrite') !== 'true') {
++        throw new Error('Invalid DeckWise archive checksum or overwrite grant');
++      }
++      headers.delete('host');
++      headers.set('content-length', String(size));
++      const body = await streamFactory();
++      try {
++        if (body.contentLength !== size) throw new Error('DeckWise saved PPTX changed before upload');
++        const uploaded = await request(url, {method: 'PUT', headers, body: body.readStream, duplex: 'half', redirect: 'error',
++          signal: AbortSignal.timeout(600_000)});
++        await uploaded.body?.cancel();
++        // A concurrent save with the same digest may already have completed this immutable object.
++        if (!uploaded.ok && (uploaded.status !== 409 || (await grant()).url !== null)) {
++          throw new Error('DeckWise saved PPTX archive upload failed');
++        }
++      } finally {
++        body.readStream.destroy();
++      }
++    }
++    return {deckwiseArchiveSha256: hash, deckwiseArchiveSize: size};
++  };
++}
++
++module.exports = {createDeckWiseArchive};
+diff --git a/DocService/sources/deckwiseEditorAccess.js b/DocService/sources/deckwiseEditorAccess.js
+new file mode 100644
+index 00000000..80b16f00
+--- /dev/null
++++ b/DocService/sources/deckwiseEditorAccess.js
+@@ -0,0 +1,89 @@
++'use strict';
++
++const writeMessages = new Set(['getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart']);
++const writeRpcMessages = new Set(['sendForm', 'saveRelativeFromChanges', 'wopi_RenameFile', 'wopi_RefreshFile', 'deckwiseTeachingTts']);
++const guardedMessages = new Set([...writeMessages, 'openDocument', 'rpc']);
++const managedClientId = /^tenant-[1-9][0-9]{0,18}-user-[1-9][0-9]{0,18}-client-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
++
++function isWriteMessage(data, user) {
++  return writeMessages.has(data.type) ||
++    (data.type === 'rpc' && writeRpcMessages.has(data.data?.type)) ||
++    !user.view;
++}
++
++function isManagedClientUserId(userId) {
++  return managedClientId.test(userId || '');
++}
++
++function createEditorAccess(endpoint, secret, request = fetch) {
++  if (!endpoint && !secret) return null;
++  if (!endpoint || !secret) throw new Error('Incomplete DeckWise editor access configuration');
++  const url = new URL(endpoint);
++  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))) {
++    throw new Error('DeckWise editor access requires HTTPS or loopback HTTP');
++  }
++  if (url.username || url.password || url.search || url.hash || !secret || Buffer.byteLength(secret) < 32 || /[\r\n]/u.test(secret)) {
++    throw new Error('Invalid DeckWise editor access configuration');
++  }
++  const check = async (documentKey, docsUserId, edit) => {
++    const target = new URL(url);
++    target.search = new URLSearchParams({documentKey, docsUserId, edit});
++    try {
++      const response = await request(target, {
++        method: 'POST',
++        headers: {'X-DeckWise-Docs-Access': secret},
++        redirect: 'error',
++        signal: AbortSignal.timeout(2000)
++      });
++      try { await response.body?.cancel(); } catch { /* The access decision depends on the response status only. */ }
++      if (response.status === 204) return 'allowed';
++      if (response.status === 403) return 'denied';
++    } catch {
++      // The caller distinguishes a revoked mount from an unavailable Platform.
++    }
++    return 'unavailable';
++  };
++  check.teaching = async (documentKey, docsUserId, assetId) => {
++    if (assetId !== undefined && (typeof assetId !== 'string' || !/^[a-f0-9-]{36}$/u.test(assetId)))
++      return {code: 46600, message: 'TEACHING_INVALID_REQUEST'};
++    const target = new URL('editor-teaching', url);
++    target.search = new URLSearchParams({documentKey, docsUserId, ...(assetId === undefined ? {} : {assetId})});
++    const response = await request(target, {
++      method: 'POST',
++      headers: {'X-DeckWise-Docs-Access': secret},
++      redirect: 'error',
++      signal: AbortSignal.timeout(30000)
++    });
++    if (!response.ok) {
++      await response.body?.cancel();
++      return {code: 46606, message: 'ONLINE_TEACHING_UNAVAILABLE'};
++    }
++    return response.json();
++  };
++  check.tts = async (documentKey, docsUserId, command) => {
++    if (!command || !['models', 'quote', 'submit'].includes(command.operation))
++      return {code: 46001, message: 'INVALID_REQUEST'};
++    const body = JSON.stringify(command);
++    if (Buffer.byteLength(body) > 32768) return {code: 46001, message: 'INVALID_REQUEST'};
++    const target = new URL('editor-tts', url);
++    target.search = new URLSearchParams({documentKey, docsUserId});
++    const response = await request(target, {
++      method: 'POST',
++      headers: {'X-DeckWise-Docs-Access': secret, 'Content-Type': 'application/json'},
++      redirect: 'error',
++      signal: AbortSignal.timeout(185000),
++      body
++    });
++    if (!response.ok) {
++      try { await response.body?.cancel(); } catch { /* The status already determines the outcome. */ }
++      if (response.status >= 500 && command.operation === 'submit') {
++        return {code: 46016, message: 'UPSTREAM_OUTCOME_UNKNOWN'};
++      }
++      return {code: 46000, message: response.status === 403 ? 'AUTH_REQUIRED' : 'ONLINE_TTS_UNAVAILABLE'};
++    }
++    return response.json();
++  };
++  return check;
++}
++
++module.exports = {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage};
+diff --git a/tests/unit/deckwiseEditorAccess.tests.js b/tests/unit/deckwiseEditorAccess.tests.js
+new file mode 100644
+index 00000000..7b2316bc
+--- /dev/null
++++ b/tests/unit/deckwiseEditorAccess.tests.js
+@@ -0,0 +1,51 @@
++'use strict';
++
++const {describe, it, expect} = require('@jest/globals');
++const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('../../DocService/sources/deckwiseEditorAccess');
++
++describe('DeckWise registered editor access', () => {
++  const secret = 'a-local-test-secret-with-more-than-thirty-two-bytes';
++  const identity = ['courseware-key', 'tenant-1-user-2-client-11111111-1111-4111-8111-111111111111', true];
++
++  it('requires a trusted endpoint and strong shared secret', () => {
++    for (const [url, key] of [
++      ['http://docs.example/access', secret],
++      ['http://127.0.0.1/access', 'short'],
++      ['https://docs.example/access?redirect=unsafe', secret],
++      ['https://user:pass@docs.example/access', secret],
++      ['https://docs.example/access', secret + '\nInjected: true'],
++    ]) expect(() => createEditorAccess(url, key)).toThrow();
++    expect(createEditorAccess(undefined, undefined)).toBeNull();
++    expect(isManagedClientUserId(identity[1])).toBe(true);
++    expect(isManagedClientUserId('ordinary-user-id')).toBe(false);
++  });
++
++  it('allows the exact registered request, denies revoked mounts and fails closed on outages', async () => {
++    const calls = [];
++    const access = createEditorAccess('https://platform.example/courseware/document-server/editor-access', secret,
++      async (url, options) => {
++        calls.push({url, options});
++        return {status: calls.length === 1 ? 204 : calls.length === 2 ? 403 : 503, body: null};
++      });
++    expect(await access(...identity)).toBe('allowed');
++    expect(await access(...identity)).toBe('denied');
++    expect(await access(...identity)).toBe('unavailable');
++    expect(calls[0].url.searchParams.get('documentKey')).toBe(identity[0]);
++    expect(calls[0].url.searchParams.get('docsUserId')).toBe(identity[1]);
++    expect(calls[0].options.headers['X-DeckWise-Docs-Access']).toBe(secret);
++    expect(calls[0].options.redirect).toBe('error');
++  });
++
++  it('keeps every protocol path that can expose or change a document behind admission', () => {
++    for (const type of ['openDocument', 'getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart', 'rpc']) {
++      expect(guardedMessages.has(type)).toBe(true);
++    }
++    expect(isWriteMessage({type: 'openDocument'}, {view: true})).toBe(false);
++    expect(isWriteMessage({type: 'saveChanges'}, {view: true})).toBe(true);
++    expect(isWriteMessage({type: 'unSaveLock'}, {view: true})).toBe(true);
++    for (const type of ['sendForm', 'saveRelativeFromChanges', 'wopi_RenameFile', 'wopi_RefreshFile']) {
++      expect(isWriteMessage({type: 'rpc', data: {type}}, {view: true})).toBe(true);
++    }
++    expect(isWriteMessage({type: 'rpc', data: {type: 'pathurls'}}, {view: true})).toBe(false);
++  });
++});

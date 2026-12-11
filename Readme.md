@@ -195,19 +195,19 @@ For a local build, use the steps below.
 
 Use the WiseOffice and DeckWise sources containing the online teaching
 integration. Install those projects' build dependencies first. The image uses
-the official ONLYOFFICE Docs 10.0.0-169 container as its base. This build was
-tested on Linux x86-64.
+the official ONLYOFFICE Docs 9.3.0-138 container as its base. Its DeckWise
+server patch targets the matching pinned 9.3 sources. This build targets Linux
+x86-64.
 
 Run from the DocumentServer root. Set `OFFICE_DIR` to the WiseOffice checkout,
-`DESKTOP_DIR` to the DeckWise checkout and `SDK_DIR` to
-[the SDK.js source at commit 3679e03](https://github.com/ONLYOFFICE/sdkjs/tree/3679e0375a758d7dc59d31337a45461be3525ed8).
+`DESKTOP_DIR` to the DeckWise checkout and `SERVER_DIR` to a new directory for ONLYOFFICE/server at commit 34adaee.
 
 ```bash
-git -c submodule.server.url=https://github.com/ONLYOFFICE/server.git submodule update --init server
-git -C server apply ../deckwise-server.patch
+git clone https://github.com/ONLYOFFICE/server.git "$SERVER_DIR"
+git -C "$SERVER_DIR" checkout 34adaeeb4cc1e032a5cf188924880a25546dc67c
+git -C "$SERVER_DIR" apply "$PWD/deckwise-server-9.3.patch"
 
 output=$(mktemp -d)
-PRODUCT_VERSION=10.0.0 BUILD_NUMBER=169 python3 "$SDK_DIR/build/build.py" --product slide
 node "$DESKTOP_DIR/scripts/build-wiseoffice-maic.mjs" "$OFFICE_DIR" "$output/teaching" --docs-native
 base_image=$(awk '/^FROM onlyoffice\/documentserver:/ { print $2; exit }' Dockerfile.deckwise)
 docker pull "$base_image"
@@ -217,13 +217,14 @@ docker rm -v "$container"
 node "$OFFICE_DIR/bin/build-courseware-online.mjs" "$output/client" "$output/plugins.js"
 cp -R "$output/teaching/deckwise-runtime" "$output/client/"
 
-docker build -f Dockerfile.deckwise -t deckwise-documentserver:10.0.0-169 \
-  --build-context slide-sdk="$SDK_DIR/deploy/sdkjs/slide" \
+docker buildx build -f Dockerfile.deckwise -t deckwise-documentserver:9.3.0-138 \
+  --build-context server="$SERVER_DIR" \
   --build-context wiseoffice="$output/teaching" \
   --build-context client="$output/client" .
 ```
 
-Run the patch command once per clean server checkout.
+Run the patch command once per clean server checkout. Keep the 10.0 server
+checkout separate because this patch targets the pinned 9.3 source tree.
 
 If Sharp's GitHub binary downloads time out on the build host, set Docker
 build arguments `npm_config_sharp_libvips_binary_host` and
