@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ganity/document
-          ref: a37e31f046926a5e55844b7807f98f1c5215aa81
+          ref: 6ba9d1211092accb3ced5ab1981b0b6ee9e27bac
           path: build-inputs/office
           persist-credentials: false
       - name: Check out DeckWise
