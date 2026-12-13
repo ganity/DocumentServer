@@ -31,6 +31,14 @@ RUN set -eu; \
     sed -i 's#service supervisor start#/etc/init.d/supervisor start#' /app/ds/run-document-server.sh; \
     grep -F '/etc/init.d/supervisor start' /app/ds/run-document-server.sh
 
+# The converter prefers the precompiled SDK. Invalidate it before generating the
+# runtime caches and copying the same loader to the collaboration client.
+WORKDIR /var/www/onlyoffice/documentserver/sdkjs/slide
+COPY deckwise-slide-ids.cjs /tmp/
+RUN node /tmp/deckwise-slide-ids.cjs sdk-all.js \
+    && node --check sdk-all.js \
+    && rm -f sdk-all.bin sdk-all.bin.gz sdk-all.cache /tmp/deckwise-slide-ids.cjs
+
 WORKDIR /var/www/onlyoffice/deckwise-slide-sdk
 RUN cp /var/www/onlyoffice/documentserver/sdkjs/slide/sdk-all-min.js /var/www/onlyoffice/documentserver/sdkjs/slide/sdk-all.js ./
 COPY --from=wiseoffice wiseoffice-teaching.js /tmp/wiseoffice-teaching.js
