@@ -12,7 +12,7 @@
 	url = ../sdkjs.git
 [submodule "server"]
 	path = server
-	url = ../server.git
+	url = https://github.com/ganity/server.git
 [submodule "web-apps"]
 	path = web-apps
 	url = ../web-apps.git
