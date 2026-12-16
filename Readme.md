@@ -179,9 +179,13 @@ the Platform `/courseware/document-server/editor-access` endpoint and set
 `DECKWISE_DOCS_ACCESS_SECRET` to the same 32-byte-or-longer secret configured
 as `trainwise.courseware.document-server.access-check-secret` in Platform.
 Set both variables on every Docs co-authoring service instance. Registered
-DeckWise editor identities are denied if this check is not configured. A
-Platform denial or outage closes the affected editor connection without
-changing document bytes already accepted by Docs.
+DeckWise editor identities are denied if this check is not configured.
+Opening a document and performing guarded operations require a 204 response.
+Each access request times out after 30 seconds. Docs rechecks each connection
+every 60 seconds and tolerates three consecutive unavailable responses.
+A successful recheck resets the count. A fourth failure closes the connection
+with a connection warning. A 403 denial or 410 expired session closes it
+immediately with the corresponding warning. Docs retains accepted changes.
 
 #### Build the DeckWise image
 

@@ -1,17 +1,19 @@
 diff --git a/DocService/sources/DocsCoServer.js b/DocService/sources/DocsCoServer.js
-index 0b0ca5a0..048c4ec8 100644
+index 0b0ca5a0..bc5db0b3 100644
 --- a/DocService/sources/DocsCoServer.js
 +++ b/DocService/sources/DocsCoServer.js
-@@ -102,6 +102,8 @@ const operationContext = require('./../../Common/sources/operationContext');
+@@ -102,6 +102,10 @@ const operationContext = require('./../../Common/sources/operationContext');
  const tenantManager = require('./../../Common/sources/tenantManager');
  const {notificationTypes, ...notificationService} = require('../../Common/sources/notificationService');
  const aiProxyHandler = require('./ai/aiProxyHandler');
-+const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('./deckwiseEditorAccess');
++const {
++  createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer
++} = require('./deckwiseEditorAccess');
 +const deckwiseEditorAccess = createEditorAccess(process.env.DECKWISE_DOCS_ACCESS_URL, process.env.DECKWISE_DOCS_ACCESS_SECRET);
  
  const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
  const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
-@@ -954,7 +956,8 @@ async function applyForceSaveCache(
+@@ -954,7 +958,8 @@ async function applyForceSaveCache(
    opt_formdata,
    opt_userId,
    opt_userIndex,
@@ -21,7 +23,7 @@ index 0b0ca5a0..048c4ec8 100644
  ) {
    const res = {ok: false, notModified: false, inProgress: false, startedForceSave: null};
    if (!forceSave) {
-@@ -962,8 +965,11 @@ async function applyForceSaveCache(
+@@ -962,8 +967,11 @@ async function applyForceSaveCache(
      return res;
    }
    const forceSaveCache = await checkForceSaveCache(ctx, forceSave.convertInfo);
@@ -34,7 +36,7 @@ index 0b0ca5a0..048c4ec8 100644
        //c_oAscForceSaveTypes.Form has uniqueue options {'documentLayout': {'isPrint': true}}; dont use it for other types
        const forceSaveCached = forceSaveCache.cmd?.getForceSave()?.getType();
        const cacheHasSameOptions =
-@@ -975,6 +981,9 @@ async function applyForceSaveCache(
+@@ -975,6 +983,9 @@ async function applyForceSaveCache(
            res.notModified = true;
          } else {
            const cmd = forceSaveCache.cmd;
@@ -44,7 +46,7 @@ index 0b0ca5a0..048c4ec8 100644
            cmd.setUserConnectionDocId(opt_userConnectionDocId);
            cmd.setUserConnectionId(opt_userConnectionId);
            cmd.setResponseKey(opt_responseKey);
-@@ -1039,7 +1048,8 @@ async function startForceSave(
+@@ -1039,7 +1050,8 @@ async function startForceSave(
    opt_initShardKey,
    opt_jsonParams,
    opt_changeInfo,
@@ -54,7 +56,7 @@ index 0b0ca5a0..048c4ec8 100644
  ) {
    const tenForceSaveUsingButtonWithoutChanges = ctx.getCfg(
      'services.CoAuthoring.server.forceSaveUsingButtonWithoutChanges',
-@@ -1064,7 +1074,7 @@ async function startForceSave(
+@@ -1064,7 +1076,7 @@ async function startForceSave(
          opt_conn &&
          (commonDefines.c_oAscForceSaveTypes.Form === type ||
            (commonDefines.c_oAscForceSaveTypes.Button === type && tenForceSaveUsingButtonWithoutChanges));
@@ -63,7 +65,7 @@ index 0b0ca5a0..048c4ec8 100644
        if (startWithoutChanges) {
          //stub to send forms without changes
          const newChangesLastDate = new Date();
-@@ -1074,7 +1084,18 @@ async function startForceSave(
+@@ -1074,7 +1086,18 @@ async function startForceSave(
          if (opt_conn) {
            changeInfo = getExternalChangeInfo(opt_conn.user, newChangesLastTime, opt_conn.lang);
          }
@@ -83,7 +85,7 @@ index 0b0ca5a0..048c4ec8 100644
          forceSave = await editorData.getForceSave(ctx, docId);
        }
        const applyCacheRes = await applyForceSaveCache(
-@@ -1088,7 +1109,8 @@ async function startForceSave(
+@@ -1088,7 +1111,8 @@ async function startForceSave(
          opt_formdata,
          opt_userId,
          opt_userIndex,
@@ -93,7 +95,7 @@ index 0b0ca5a0..048c4ec8 100644
        );
        startedForceSave = applyCacheRes.startedForceSave;
        if (applyCacheRes.notModified) {
-@@ -1256,8 +1278,35 @@ async function startWopiRPC(ctx, docId, userId, userIdOriginal, data) {
+@@ -1256,8 +1280,35 @@ async function startWopiRPC(ctx, docId, userId, userIdOriginal, data) {
  }
  function* startRPC(ctx, conn, responseKey, data) {
    const docId = conn.docId;
@@ -129,7 +131,7 @@ index 0b0ca5a0..048c4ec8 100644
      case 'sendForm': {
        let forceSaveRes;
        if (conn.user) {
-@@ -1483,6 +1532,13 @@ function dropUserFromDocument(ctx, docId, users, description) {
+@@ -1483,6 +1534,14 @@ function dropUserFromDocument(ctx, docId, users, description) {
      }
    }
  }
@@ -137,13 +139,14 @@ index 0b0ca5a0..048c4ec8 100644
 +function closeDeckwiseConnection(ctx, conn, access) {
 +  if (!conn.connected) return;
 +  if (access === 'unavailable') ctx.logger.warn('DeckWise editor access check unavailable');
-+  sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
++  const {code, description} = editorAccessDisconnectReason(access);
++  sendDataDisconnectReason(ctx, conn, code, description);
 +  conn.disconnect(true);
 +}
  function getLocalConnectionCount(ctx, docId) {
    return connections.reduce((count, conn) => {
      if (conn.docId === docId && conn.tenant === ctx.tenant) {
-@@ -1903,6 +1959,14 @@ exports.install = function (server, app, callbackFunction) {
+@@ -1903,6 +1962,14 @@ exports.install = function (server, app, callbackFunction) {
                ctx.logger.debug('Server shutdown receive data');
                return;
              }
@@ -158,7 +161,18 @@ index 0b0ca5a0..048c4ec8 100644
              if (
                (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
                ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
-@@ -1940,6 +2004,7 @@ exports.install = function (server, app, callbackFunction) {
+@@ -1919,6 +1986,10 @@ exports.install = function (server, app, callbackFunction) {
+                   yield* auth(ctx, conn, data);
+                 } catch (err) {
+                   ctx.logger.error('auth error: %s', err.stack);
++                  if (deckwiseEditorAccess) {
++                    closeDeckwiseConnection(ctx, conn);
++                    return;
++                  }
+                   sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
+                   conn.disconnect(true);
+                   return;
+@@ -1940,6 +2011,7 @@ exports.install = function (server, app, callbackFunction) {
                  yield* isSaveLock(ctx, conn, data);
                  break;
                case 'unSaveLock':
@@ -166,7 +180,7 @@ index 0b0ca5a0..048c4ec8 100644
                  yield* unSaveLock(ctx, conn, -1, -1, -1);
                  break; // The index is sent -1, because this is an emergency withdrawal without saving
                case 'getMessages':
-@@ -2013,6 +2078,7 @@ exports.install = function (server, app, callbackFunction) {
+@@ -2013,6 +2085,7 @@ exports.install = function (server, app, callbackFunction) {
          });
        });
        conn.on('disconnect', reason => {
@@ -174,7 +188,7 @@ index 0b0ca5a0..048c4ec8 100644
          return co(function* () {
            const ctx = new operationContext.Context();
            try {
-@@ -2816,6 +2882,10 @@ exports.install = function (server, app, callbackFunction) {
+@@ -2816,6 +2889,10 @@ exports.install = function (server, app, callbackFunction) {
          if (checkJwtRes.decoded) {
            isDecoded = true;
            const decoded = checkJwtRes.decoded;
@@ -185,16 +199,21 @@ index 0b0ca5a0..048c4ec8 100644
            let fillDataFromJwtRes = false;
            if (wopiClient.isWopiJwtToken(decoded)) {
              //wopi
-@@ -2843,7 +2913,7 @@ exports.install = function (server, app, callbackFunction) {
+@@ -2843,8 +2920,12 @@ exports.install = function (server, app, callbackFunction) {
                }
              }
            }
 -          if (!fillDataFromJwtRes) {
 +          if (!fillDataFromJwtRes || (deckwiseEditorAccess && (decoded.document.key !== data.docid || decoded.editorConfig.user.id !== data.user.id))) {
              ctx.logger.warn('fillDataFromJwt return false');
++            if (deckwiseEditorAccess) {
++              closeDeckwiseConnection(ctx, conn);
++              return;
++            }
              sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
              conn.disconnect(true);
-@@ -2860,6 +2930,19 @@ exports.install = function (server, app, callbackFunction) {
+             return;
+@@ -2860,6 +2941,19 @@ exports.install = function (server, app, callbackFunction) {
        const docId = data.docid;
        const user = data.user;
  
@@ -214,29 +233,17 @@ index 0b0ca5a0..048c4ec8 100644
        let wopiParams = null,
          wopiParamsFull = null,
          openedAtStr;
-@@ -2968,6 +3051,21 @@ exports.install = function (server, app, callbackFunction) {
+@@ -2968,6 +3062,9 @@ exports.install = function (server, app, callbackFunction) {
          indexUser: curIndexUser,
          view: !isEditMode(data.permissions, data.mode)
        };
 +      if (deckwiseEditorAccess && !conn.deckwiseAccessTimer) {
-+        let checking = false;
-+        conn.deckwiseAccessTimer = setInterval(async () => {
-+          if (!conn.connected || checking) return;
-+          checking = true;
-+          try {
-+            const access = await deckwiseEditorAccess(conn.docId, conn.user.idOriginal, !conn.user.view);
-+            if (access !== 'allowed') {
-+              closeDeckwiseConnection(ctx, conn, access);
-+            }
-+          } finally {
-+            checking = false;
-+          }
-+        }, 5000);
++        conn.deckwiseAccessTimer = startEditorAccessTimer(conn, deckwiseEditorAccess, access => closeDeckwiseConnection(ctx, conn, access));
 +      }
        if (conn.user.view && utils.isLiveViewerSupport(licenseInfo)) {
          conn.coEditingMode = data.coEditingMode;
        }
-@@ -3544,6 +3642,17 @@ exports.install = function (server, app, callbackFunction) {
+@@ -3544,6 +3641,17 @@ exports.install = function (server, app, callbackFunction) {
        userId = conn.user.id;
      ctx.logger.info('Start saveChanges: reSave: %s', data.reSave);
  
@@ -254,7 +261,7 @@ index 0b0ca5a0..048c4ec8 100644
      const lockRes = yield editorData.lockSave(ctx, docId, userId, tenExpSaveLock);
      if (!lockRes) {
        //should not be here. cfgExpSaveLock - 60sec, sockjs disconnects after 25sec
-@@ -3553,6 +3662,12 @@ exports.install = function (server, app, callbackFunction) {
+@@ -3553,6 +3661,12 @@ exports.install = function (server, app, callbackFunction) {
  
      let puckerIndex = yield* getChangesIndex(ctx, docId);
  
@@ -267,7 +274,7 @@ index 0b0ca5a0..048c4ec8 100644
      if (constants.CONN_CLOSED === conn.conn.readyState) {
        //closing could happen during async action
        return;
-@@ -3659,11 +3774,11 @@ exports.install = function (server, app, callbackFunction) {
+@@ -3659,11 +3773,11 @@ exports.install = function (server, app, callbackFunction) {
            userId
          );
        }
@@ -282,7 +289,7 @@ index 0b0ca5a0..048c4ec8 100644
      } else {
        let changesToSend = arrNewDocumentChanges;
        if (changesToSend.length > tenPubSubMaxChanges) {
-@@ -3706,6 +3821,37 @@ exports.install = function (server, app, callbackFunction) {
+@@ -3706,6 +3820,37 @@ exports.install = function (server, app, callbackFunction) {
      if (!conn.user) {
        return;
      }
@@ -320,7 +327,7 @@ index 0b0ca5a0..048c4ec8 100644
      let lockRes = true;
      //check changesIndex for compatibility or 0 in case of first save
      if (data.syncChangesIndex) {
-@@ -3744,10 +3890,10 @@ exports.install = function (server, app, callbackFunction) {
+@@ -3744,10 +3889,10 @@ exports.install = function (server, app, callbackFunction) {
    }
  
    // Removing lock from save
@@ -333,7 +340,7 @@ index 0b0ca5a0..048c4ec8 100644
      } else {
        ctx.logger.warn('unSaveLock failure');
      }
-@@ -4578,7 +4724,7 @@ async function proxyCommand(ctx, req, params) {
+@@ -4578,7 +4723,7 @@ async function proxyCommand(ctx, req, params) {
   * @param output{{ key: string, error: number, version: undefined | string, users: [string]}}} Mutable. Response body.
   * @returns undefined.
   */
@@ -342,7 +349,7 @@ index 0b0ca5a0..048c4ec8 100644
    const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
  
    const docId = params.key;
-@@ -4621,20 +4767,23 @@ function* commandHandle(ctx, params, req, output) {
+@@ -4621,20 +4766,23 @@ function* commandHandle(ctx, params, req, output) {
        break;
      }
      case 'forcesave': {
@@ -380,7 +387,7 @@ index 0b0ca5a0..048c4ec8 100644
        break;
      }
      case 'meta': {
-@@ -4720,7 +4869,7 @@ exports.commandFromServer = function (req, res) {
+@@ -4720,7 +4868,7 @@ exports.commandFromServer = function (req, res) {
            postRes = yield proxyCommand(ctx, req, params);
          } else {
            ctx.logger.debug('commandFromServer: c = %s', params.c);
@@ -513,12 +520,13 @@ index 00000000..de45cdc4
 +module.exports = {createDeckWiseArchive};
 diff --git a/DocService/sources/deckwiseEditorAccess.js b/DocService/sources/deckwiseEditorAccess.js
 new file mode 100644
-index 00000000..80b16f00
+index 00000000..0d12fa83
 --- /dev/null
 +++ b/DocService/sources/deckwiseEditorAccess.js
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,117 @@
 +'use strict';
 +
++const constants = require('../../Common/sources/constants');
 +const writeMessages = new Set(['getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart']);
 +const writeRpcMessages = new Set(['sendForm', 'saveRelativeFromChanges', 'wopi_RenameFile', 'wopi_RefreshFile', 'deckwiseTeachingTts']);
 +const guardedMessages = new Set([...writeMessages, 'openDocument', 'rpc']);
@@ -532,6 +540,32 @@ index 00000000..80b16f00
 +
 +function isManagedClientUserId(userId) {
 +  return managedClientId.test(userId || '');
++}
++
++function editorAccessDisconnectReason(access) {
++  if (access === 'denied') return {code: constants.ACCESS_DENIED_CODE, description: constants.ACCESS_DENIED_REASON};
++  if (access === 'closed') return {code: constants.SESSION_ABSOLUTE_CODE, description: constants.SESSION_ABSOLUTE_REASON};
++  return {code: constants.RECONNECT_FAILED_CODE, description: constants.RECONNECT_FAILED};
++}
++
++// Only background checks have a grace period. Opening and editing still require a positive decision.
++function startEditorAccessTimer(conn, check, close) {
++  let checking = false;
++  let failures = 0;
++  return setInterval(async () => {
++    if (!conn.connected || checking) return;
++    checking = true;
++    try {
++      const access = await check(conn.docId, conn.user.idOriginal, !conn.user.view);
++      if (access === 'allowed') {
++        failures = 0;
++      } else if (access !== 'unavailable' || ++failures > 3) {
++        close(access);
++      }
++    } finally {
++      checking = false;
++    }
++  }, 60_000);
 +}
 +
 +function createEditorAccess(endpoint, secret, request = fetch) {
@@ -552,11 +586,12 @@ index 00000000..80b16f00
 +        method: 'POST',
 +        headers: {'X-DeckWise-Docs-Access': secret},
 +        redirect: 'error',
-+        signal: AbortSignal.timeout(2000)
++        signal: AbortSignal.timeout(30_000)
 +      });
 +      try { await response.body?.cancel(); } catch { /* The access decision depends on the response status only. */ }
 +      if (response.status === 204) return 'allowed';
 +      if (response.status === 403) return 'denied';
++      if (response.status === 410) return 'closed';
 +    } catch {
 +      // The caller distinguishes a revoked mount from an unavailable Platform.
 +    }
@@ -605,17 +640,19 @@ index 00000000..80b16f00
 +  return check;
 +}
 +
-+module.exports = {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage};
++module.exports = {createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer};
 diff --git a/tests/unit/deckwiseEditorAccess.tests.js b/tests/unit/deckwiseEditorAccess.tests.js
 new file mode 100644
-index 00000000..7b2316bc
+index 00000000..3fa89198
 --- /dev/null
 +++ b/tests/unit/deckwiseEditorAccess.tests.js
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,99 @@
 +'use strict';
 +
-+const {describe, it, expect} = require('@jest/globals');
-+const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('../../DocService/sources/deckwiseEditorAccess');
++const {describe, it, expect, jest: jestApi, afterEach} = require('@jest/globals');
++const {
++  createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer
++} = require('../../DocService/sources/deckwiseEditorAccess');
 +
 +describe('DeckWise registered editor access', () => {
 +  const secret = 'a-local-test-secret-with-more-than-thirty-two-bytes';
@@ -649,6 +686,52 @@ index 00000000..7b2316bc
 +    expect(calls[0].options.headers['X-DeckWise-Docs-Access']).toBe(secret);
 +    expect(calls[0].options.redirect).toBe('error');
 +  });
++
++  afterEach(() => {
++    jestApi.restoreAllMocks();
++    jestApi.useRealTimers();
++  });
++
++  it('gives the access request 30 seconds and treats a timeout as unavailable', async () => {
++    const timeout = jestApi.spyOn(AbortSignal, 'timeout');
++    const check = createEditorAccess('https://platform.example/editor-access', secret, async () => {
++      throw new Error('timeout');
++    });
++    expect(await check(...identity)).toBe('unavailable');
++    expect(timeout).toHaveBeenCalledWith(30_000);
++  });
++
++  function watch(statuses) {
++    jestApi.useFakeTimers();
++    const request = jestApi.fn(async () => ({status: statuses.shift()}));
++    const check = createEditorAccess('https://platform.example/editor-access', secret, request);
++    const conn = {connected: true, docId: identity[0], user: {idOriginal: identity[1], view: false}};
++    const close = jestApi.fn();
++    startEditorAccessTimer(conn, check, close);
++    return {request, close};
++  }
++
++  it('checks once a minute and allows three consecutive outages per successful check', async () => {
++    const {request, close} = watch([503, 502, 401, 204, 503, 503, 503, 503]);
++    await jestApi.advanceTimersByTimeAsync(59_999);
++    expect(request).not.toHaveBeenCalled();
++    await jestApi.advanceTimersByTimeAsync(1);
++    expect(request).toHaveBeenCalledTimes(1);
++    await jestApi.advanceTimersByTimeAsync(6 * 60_000);
++    expect(close).not.toHaveBeenCalled();
++    await jestApi.advanceTimersByTimeAsync(60_000);
++    expect(close).toHaveBeenCalledWith('unavailable');
++    expect(editorAccessDisconnectReason('unavailable').code).toBe(4012);
++  });
++
++  it.each([[403, 'denied', 4004], [410, 'closed', 4003]])(
++    'closes immediately on HTTP %i with the correct editor warning', async (status, access, code) => {
++      const {close} = watch([status]);
++      await jestApi.advanceTimersByTimeAsync(60_000);
++      expect(close).toHaveBeenCalledWith(access);
++      expect(editorAccessDisconnectReason(access).code).toBe(code);
++    }
++  );
 +
 +  it('keeps every protocol path that can expose or change a document behind admission', () => {
 +    for (const type of ['openDocument', 'getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart', 'rpc']) {
